@@ -6,16 +6,21 @@ uses an LLM to parse intent, and controls Tuya devices via the cloud API.
 Also serves as an Alexa Custom Skill endpoint.
 """
 
+import base64
+import hmac
 import json
 import os
 import re
 import shutil
 import subprocess
 import sys
+import urllib.parse
+import urllib.request
+from datetime import datetime, timezone
 from typing import Any
 
 import tinytuya
-from fastapi import FastAPI, Request
+from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from fastapi.responses import JSONResponse
 from fastapi.middleware.cors import CORSMiddleware
 
@@ -37,6 +42,23 @@ HERMES_BIN = os.environ.get(
 
 # Alexa skill application ID — set this when you create the skill
 ALEXA_SKILL_ID = os.environ.get("ALEXA_SKILL_ID", "")
+
+# Shared secret required on device-control endpoints (X-API-Key header).
+# Generate with: openssl rand -hex 32
+# Fail closed: if unset, /command, /devices and /status reject every request.
+# (A localhost exemption would be unsafe: tunnels such as ngrok make remote
+# requests appear to come from 127.0.0.1.)
+TUYA_HOUSE_API_KEY = os.environ.get("TUYA_HOUSE_API_KEY", "")
+
+# Browser origins allowed by CORS (comma-separated). The bundled UI is
+# same-origin and does not need CORS; this only matters for other web clients.
+ALLOWED_ORIGINS = [
+    o.strip()
+    for o in os.environ.get(
+        "ALLOWED_ORIGINS", "http://localhost:8321,http://127.0.0.1:8321"
+    ).split(",")
+    if o.strip()
+]
 
 # ---------------------------------------------------------------------------
 # Tuya Cloud connection
@@ -237,10 +259,61 @@ def parse_intent_simple(text: str) -> dict:
 # ---------------------------------------------------------------------------
 # Device control
 # ---------------------------------------------------------------------------
+
+ALLOWED_ACTIONS = {
+    "on", "off", "set_color", "set_brightness", "set_temperature",
+    "set_mode", "set_fan_speed", "get_status",
+}
+ALLOWED_MODES = {"auto", "cold", "hot", "wet", "wind", "dry", "fan"}
+
+
+def validate_intent(intent: dict) -> str | None:
+    """Allowlist-check a parsed intent (incl. LLM output) before execution.
+
+    Returns an error string, or None if the intent is safe to execute.
+    Device existence is checked in execute_command against NAME_MAP.
+    """
+    if not isinstance(intent, dict):
+        return "Invalid intent"
+    if "error" in intent:
+        return str(intent["error"])
+    action = intent.get("action", "")
+    if action not in ALLOWED_ACTIONS:
+        return f"Action not allowed: {action!r}"
+    if not isinstance(intent.get("device", ""), str) or not intent.get("device"):
+        return "Missing device"
+    params = intent.get("params", {})
+    if params is None:
+        params = {}
+        intent["params"] = params
+    if not isinstance(params, dict):
+        return "Invalid params"
+    try:
+        if action == "set_brightness":
+            params["brightness"] = max(1, min(100, int(params.get("brightness", 50))))
+        elif action == "set_temperature":
+            temp = float(params.get("temperature", 72))
+            if not 5 <= temp <= 95:  # covers Celsius and Fahrenheit setpoints
+                return "Temperature out of range"
+            params["temperature"] = int(temp)
+        elif action == "set_fan_speed":
+            params["speed"] = max(1, min(100, int(params.get("speed", 3))))
+        elif action == "set_mode":
+            if str(params.get("mode", "auto")).lower() not in ALLOWED_MODES:
+                return f"Mode not allowed: {params.get('mode')!r}"
+            params["mode"] = str(params["mode"]).lower()
+        elif action == "set_color":
+            if str(params.get("color", "")).lower() not in COLOR_MAP:
+                return f"Color not allowed: {params.get('color')!r}"
+    except (TypeError, ValueError):
+        return "Invalid parameter value"
+    return None
+
 def execute_command(intent: dict) -> dict:
     """Execute a parsed intent against Tuya Cloud API."""
-    if "error" in intent:
-        return {"success": False, "error": intent["error"]}
+    error = validate_intent(intent)
+    if error:
+        return {"success": False, "error": error}
 
     device_name = intent.get("device", "")
     action = intent.get("action", "")
@@ -363,10 +436,33 @@ app = FastAPI(title="Tuya House", version="1.0.0")
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_origins=ALLOWED_ORIGINS,
+    allow_methods=["GET", "POST"],
+    allow_headers=["Content-Type", "X-API-Key", "Authorization"],
 )
+
+if not TUYA_HOUSE_API_KEY:
+    print("WARNING: TUYA_HOUSE_API_KEY not set — /command, /devices and "
+          "/status will reject all requests (fail closed).")
+if not ALEXA_SKILL_ID:
+    print("WARNING: ALEXA_SKILL_ID not set — /alexa will reject all requests "
+          "(fail closed).")
+
+
+def require_api_key(
+    x_api_key: str = Header(default=""),
+    authorization: str = Header(default=""),
+) -> None:
+    """Require the shared secret on device-control endpoints."""
+    if not TUYA_HOUSE_API_KEY:
+        raise HTTPException(status_code=503,
+                            detail="Server auth not configured (TUYA_HOUSE_API_KEY unset)")
+    provided = x_api_key
+    if not provided and authorization.lower().startswith("bearer "):
+        provided = authorization[7:].strip()
+    if not provided or not hmac.compare_digest(provided, TUYA_HOUSE_API_KEY):
+        raise HTTPException(status_code=401, detail="Missing or invalid API key")
+
 
 # Serve web UI
 from fastapi.staticfiles import StaticFiles
@@ -389,7 +485,7 @@ def root():
     }
 
 
-@app.get("/devices")
+@app.get("/devices", dependencies=[Depends(require_api_key)])
 def list_devices():
     return [
         {
@@ -402,7 +498,7 @@ def list_devices():
     ]
 
 
-@app.get("/status/{device_name:path}")
+@app.get("/status/{device_name:path}", dependencies=[Depends(require_api_key)])
 def get_status(device_name: str):
     device = NAME_MAP.get(device_name.lower())
     if not device:
@@ -419,7 +515,7 @@ def get_status(device_name: str):
         return {"error": str(e)}
 
 
-@app.post("/command")
+@app.post("/command", dependencies=[Depends(require_api_key)])
 async def command(request: Request):
     """Natural language command endpoint.
 
@@ -442,6 +538,100 @@ async def command(request: Request):
     return {"intent": intent, "result": result}
 
 
+
+# ---------------------------------------------------------------------------
+# Alexa request verification
+# https://developer.amazon.com/en-US/docs/alexa/custom-skills/host-a-custom-skill-as-a-web-service.html
+# ---------------------------------------------------------------------------
+_cert_cache: dict[str, list] = {}
+
+
+def _load_alexa_certs(cert_url: str) -> list:
+    """Fetch and validate Amazon's signing certificate chain."""
+    parsed = urllib.parse.urlparse(cert_url)
+    # Amazon requires: https, host s3.amazonaws.com, path starting /echo.api/
+    if (parsed.scheme != "https" or parsed.hostname != "s3.amazonaws.com"
+            or not parsed.path.startswith("/echo.api/")
+            or parsed.port not in (None, 443)):
+        raise ValueError("Invalid SignatureCertChainUrl")
+    if cert_url in _cert_cache:
+        return _cert_cache[cert_url]
+    from cryptography import x509
+    with urllib.request.urlopen(cert_url, timeout=10) as resp:  # noqa: S310 (URL validated above)
+        pem = resp.read()
+    certs = []
+    for block in pem.split(b"-----END CERTIFICATE-----"):
+        if b"-----BEGIN CERTIFICATE-----" in block:
+            certs.append(x509.load_pem_x509_certificate(
+                block + b"-----END CERTIFICATE-----"))
+    if not certs:
+        raise ValueError("No certificates in chain")
+    now = datetime.now(timezone.utc)
+    for cert in certs:
+        if not (cert.not_valid_before_utc <= now <= cert.not_valid_after_utc):
+            raise ValueError("Certificate expired or not yet valid")
+    # Leaf must be issued for echo-api.amazon.com
+    from cryptography.x509.oid import NameOID
+    try:
+        san = certs[0].extensions.get_extension_for_class(
+            x509.SubjectAlternativeName).value
+        dns_names = san.get_values_for_type(x509.DNSName)
+    except x509.ExtensionNotFound:
+        dns_names = []
+    if "echo-api.amazon.com" not in dns_names:
+        raise ValueError("Certificate not issued for echo-api.amazon.com")
+    # Each certificate must be signed by the next one in the chain.
+    from cryptography.hazmat.primitives.asymmetric import padding
+    for cert, issuer in zip(certs, certs[1:]):
+        issuer.public_key().verify(
+            cert.signature, cert.tbs_certificate_bytes,
+            padding.PKCS1v15(), cert.signature_hash_algorithm)
+    _cert_cache[cert_url] = certs
+    return certs
+
+
+def verify_alexa_request(request: Request, raw_body: bytes, body: dict) -> str | None:
+    """Return an error string if the Alexa request is not authentic."""
+    if not ALEXA_SKILL_ID:
+        return "Alexa endpoint not configured (ALEXA_SKILL_ID unset)"
+    app_id = (body.get("context", {}).get("System", {})
+              .get("application", {}).get("applicationId", "")
+              or body.get("session", {}).get("application", {})
+              .get("applicationId", ""))
+    if app_id != ALEXA_SKILL_ID:
+        return "Invalid application ID"
+    # Timestamp must be within 150 seconds (replay protection).
+    ts = body.get("request", {}).get("timestamp", "")
+    try:
+        sent = datetime.fromisoformat(ts.replace("Z", "+00:00"))
+        if sent.tzinfo is None:
+            sent = sent.replace(tzinfo=timezone.utc)
+    except ValueError:
+        return "Invalid request timestamp"
+    if abs((datetime.now(timezone.utc) - sent).total_seconds()) > 150:
+        return "Request timestamp too old"
+    # Signature over the raw request body, preferring SHA-256.
+    cert_url = request.headers.get("signaturecertchainurl", "")
+    signature_b64 = request.headers.get("signature-256", "")
+    hash_name = "sha256"
+    if not signature_b64:
+        signature_b64 = request.headers.get("signature", "")
+        hash_name = "sha1"
+    if not cert_url or not signature_b64:
+        return "Missing Alexa signature headers"
+    try:
+        from cryptography.hazmat.primitives import hashes
+        from cryptography.hazmat.primitives.asymmetric import padding
+        certs = _load_alexa_certs(cert_url)
+        certs[0].public_key().verify(
+            base64.b64decode(signature_b64), raw_body,
+            padding.PKCS1v15(),
+            hashes.SHA256() if hash_name == "sha256" else hashes.SHA1())
+    except Exception:
+        return "Alexa signature verification failed"
+    return None
+
+
 @app.post("/alexa")
 async def alexa_endpoint(request: Request):
     """Alexa Custom Skill endpoint.
@@ -449,13 +639,18 @@ async def alexa_endpoint(request: Request):
     Handles LaunchRequest, IntentRequest, and SessionEndedRequest.
     The custom skill uses AMAZON.SearchQuery slot to capture raw utterances.
     """
-    body = await request.json()
+    raw_body = await request.body()
+    try:
+        body = json.loads(raw_body)
+    except (ValueError, UnicodeDecodeError):
+        return JSONResponse(status_code=400, content={"error": "Invalid JSON"})
 
-    # Verify application ID if configured
-    session = body.get("session", {})
-    app_id = session.get("application", {}).get("applicationId", "")
-    if ALEXA_SKILL_ID and app_id != ALEXA_SKILL_ID:
-        return JSONResponse(status_code=403, content={"error": "Invalid application ID"})
+    # Verify skill ID, timestamp, and Amazon's request signature.
+    # Fails closed when ALEXA_SKILL_ID is unset.
+    error = verify_alexa_request(request, raw_body, body)
+    if error:
+        status = 503 if "not configured" in error else 403
+        return JSONResponse(status_code=status, content={"error": error})
 
     request_type = body.get("request", {}).get("type", "")
 

@@ -11,6 +11,7 @@ source "$VENV/bin/activate"
 
 : "${TUYA_API_KEY:?TUYA_API_KEY must be set in the environment}"
 : "${TUYA_API_SECRET:?TUYA_API_SECRET must be set in the environment}"
+: "${TUYA_HOUSE_API_KEY:?TUYA_HOUSE_API_KEY must be set (generate: openssl rand -hex 32)}"
 export TUYA_REGION="us"
 export DEVICES_JSON="../tuya_devices.json"
 export PORT="${PORT:-8321}"
