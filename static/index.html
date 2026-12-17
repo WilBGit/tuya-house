@@ -97,12 +97,32 @@
 <script>
 const API = window.location.origin;
 
+// Device endpoints require the TUYA_HOUSE_API_KEY shared secret.
+// It is stored only in this browser's localStorage.
+function apiKey(forcePrompt) {
+  let key = localStorage.getItem('tuyaHouseApiKey') || '';
+  if (!key || forcePrompt) {
+    key = prompt('Enter the Tuya House API key (TUYA_HOUSE_API_KEY):', key) || '';
+    if (key) localStorage.setItem('tuyaHouseApiKey', key);
+  }
+  return key;
+}
+async function apiFetch(path, options = {}) {
+  const withKey = () => fetch(API + path, {
+    ...options,
+    headers: {...(options.headers || {}), 'X-API-Key': apiKey(false)},
+  });
+  let res = await withKey();
+  if (res.status === 401) { apiKey(true); res = await withKey(); }
+  return res;
+}
+
 async function sendCmd() {
   const input = document.getElementById('cmd');
   const text = input.value.trim();
   if (!text) return;
   input.value = '';
-  const res = await fetch(API + '/command', {
+  const res = await apiFetch('/command', {
     method: 'POST',
     headers: {'Content-Type': 'application/json'},
     body: JSON.stringify({text})
@@ -131,17 +151,21 @@ function showResponse(data) {
 }
 
 async function loadDevices() {
-  const res = await fetch(API + '/devices');
+  const res = await apiFetch('/devices');
   const devices = await res.json();
   const container = document.getElementById('devices');
   container.innerHTML = '';
   for (const d of devices) {
     const card = document.createElement('div');
     card.className = 'device-card';
-    card.innerHTML = `<div class="name">${d.name}</div><div class="type">${d.type}</div>`;
+    const nameEl = document.createElement('div');
+    nameEl.className = 'name'; nameEl.textContent = d.name;
+    const typeEl = document.createElement('div');
+    typeEl.className = 'type'; typeEl.textContent = d.type;
+    card.append(nameEl, typeEl);
     card.onclick = () => { document.getElementById('cmd').value = 'toggle ' + d.name; sendCmd(); };
     // Fetch status
-    fetch(API + '/status/' + encodeURIComponent(d.name))
+    apiFetch('/status/' + encodeURIComponent(d.name))
       .then(r => r.json())
       .then(data => {
         if (data.status) {
